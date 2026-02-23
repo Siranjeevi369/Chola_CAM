@@ -1,0 +1,15 @@
+{
+  "files": {
+    "main.css": "/static/css/main.3efbc873.css",
+    "main.js": "/static/js/main.0cbff458.js",
+    "static/js/368.e48874a1.chunk.js": "/static/js/368.e48874a1.chunk.js",
+    "static/js/933.bb50b466.chunk.js": "/static/js/933.bb50b466.chunk.js",
+    "static/media/Zoho_Puvi_Regular.ttf": "/static/media/Zoho_Puvi_Regular.ce42bc640c475516e371.ttf",
+    "static/media/Zoho_Puvi_Semibold.ttf": "/static/media/Zoho_Puvi_Semibold.25128e7c85b643247071.ttf",
+    "index.html": "/index.html"
+  },
+  "entrypoints": [
+    "static/css/main.3efbc873.css",
+    "static/js/main.0cbff458.js"
+  ]
+}
