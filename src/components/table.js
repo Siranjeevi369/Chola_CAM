@@ -36,93 +36,13 @@ function decodeHtml(encoded) {
 
 const decodeBase64 = (str) => {
   try {
-    // atob can throw for invalid base64
     const binary = atob(str);
     const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
     return new TextDecoder().decode(bytes);
-  } catch (e) {
+  } catch {
     return str;
   }
 };
-
-function normalizeNoteHtml(raw) {
-  if (!raw && raw !== "") return "";
-  let s = raw;
-  try {
-    s = decodeHtml(s);
-  } catch (_) {}
-
-  // try base64 decode if it decodes to something different
-  try {
-    const b = decodeBase64(s);
-    if (b && b !== s) s = b;
-  } catch (_) {}
-
-  // if JSON encoded, extract common fields
-  try {
-    const parsed = JSON.parse(s);
-    if (!parsed) return "";
-    if (Array.isArray(parsed)) {
-      return parsed
-        .map((it) => it?.Notes_Comment || it?.Note_Content || it?.Content || JSON.stringify(it))
-        .join("<br><br>");
-    }
-    return (
-      parsed?.Notes_Comment || parsed?.Note_Content || parsed?.Content || JSON.stringify(parsed)
-    );
-  } catch (_) {
-    return s;
-  }
-}
-
-// Helper: cache and fetch Notes for an Account and normalize structure
-const __notesCache = {};
-async function fetchNotesForAccount(accId) {
-  if (!accId) return [];
-  if (__notesCache[accId]) return __notesCache[accId];
-  try {
-    const NotesResp = await window.ZOHO.CRM.API.getRelatedRecords({
-      Entity: "Accounts",
-      RecordID: accId,
-      RelatedList: "Notes",
-      page: 1,
-      per_page: 200,
-      sort_order: "desc",
-      sort_by: "Created_Time",
-    });
-    let extractedNotes = Array.isArray(NotesResp?.data) ? NotesResp.data : [];
-    // normalize note shape
-    extractedNotes = extractedNotes.map((n) => ({
-      id: n?.id,
-      Note_Content: n?.Note_Content || n?.Content || n?.note_content || "",
-    }));
-    __notesCache[accId] = extractedNotes;
-    return extractedNotes;
-  } catch (e) {
-    if (window.debugging) console.log("fetchNotesForAccount", e);
-    return [];
-  }
-}
-
-function mergeCommentWithNotes(commentStr, notesArray) {
-  if (!commentStr) return commentStr;
-  let parsed;
-  try {
-    parsed = JSON.parse(commentStr);
-  } catch {
-    return commentStr;
-  }
-  if (!Array.isArray(parsed.Notes)) return commentStr;
-  const contents = [];
-  parsed.Notes.forEach((noteId) => {
-    const matchedNote = notesArray.find((note) => String(note.id) === String(noteId));
-    if (matchedNote) {
-      const normalized = normalizeNoteHtml(matchedNote.Note_Content || matchedNote.Content || matchedNote.note_content || "");
-      if (normalized) contents.push(normalized);
-    }
-  });
-  return contents.length > 0 ? contents.join("<br><br>") : commentStr;
-}
 
 //========== NOTES MERGE LOGIC END =================
 
@@ -132,10 +52,7 @@ if (typeof window === "object") {
   }
 }
 function checkKeys(obj, keys) {
-  // Get the keys of the object
   const objectKeys = Object.keys(obj);
-
-  // Check if every key in the list is present in the object keys
   return keys.every((key) => objectKeys.includes(key));
 }
 function CircularProgressWithLabel(props) {
@@ -193,38 +110,148 @@ export default function TableJS({
     msg: "",
     severity: "",
   });
-  // const allow_states = ["Agent - Pending Final Submit", "Completed", "Pending Final Submit"];
-  // const img_fields = ["Outside picture with business name board(Photo)", "Outside Front", "Outside Right Side", "Outside Left Side", "Other photo", "Agency Stamp & Sign", "Outside picture with Office name board", "Other photo (of interiors of house, vehicle, society board showing customer name etc..)", "Outside picture with name plate/plot no.", "Other Photo(Interior / Vehicle / Society Board) 1", "Other Photo(Interior / Vehicle / Society Board)", "Outside Picture with Office/Business Name Board", "Outside Picture with Name Plate / Plot No"];
   const table1Ref = useRef(null);
   const table2Ref = useRef(null);
   const isMobile = window.innerWidth <= 600;
-  // var progress = 5;
-  // const setProgress = (val) => {
-  //     progress = progress + val;
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // REUSABLE HELPER FUNCTIONS (defined at component scope for shared use)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /**
+   * decodeIfBase64
+   * Tries to base64-decode a string. Returns decoded UTF-8 string on success,
+   * or the original string if it is not valid base64 / already plain text.
+   */
+  // function decodeIfBase64(str) {
+  //   if (!str || typeof str !== "string") return str;
+  //   // Quick sanity check – real base64 has no spaces/newlines and is purely
+  //   // from the base64 alphabet.  HTML content almost always contains spaces.
+  //   const looksLikeBase64 =
+  //     str.length > 0 &&
+  //     !str.includes(" ") &&
+  //     !str.includes("\n") &&
+  //     !str.includes("<") &&
+  //     /^[A-Za-z0-9+/=]+$/.test(str.trim());
+  //   if (!looksLikeBase64) return str;
+  //   return decodeBase64(str); // uses the module-level decodeBase64 helper
   // }
-  // var report_keys = {};
-  // var condition_keys = {};
+
+  function decodeIfBase64(str) {
+  if (!str || typeof str !== "string") return str;
+
+  try {
+    // Try decode safely
+    const decoded = decodeBase64(str);
+
+    // If decoded looks readable (not binary garbage)
+    if (decoded && decoded.length > 0) {
+      return decoded;
+    }
+
+    return str;
+  } catch {
+    return str;
+  }
+}
+
+  /**
+   * extractNoteIds
+   * Parses a Notes_Comment JSON string of the shape {"Notes":["id1","id2",...]}
+   * and returns the array of IDs.  Returns [] if parsing fails or shape differs.
+   */
+  function extractNoteIds(notesCommentStr) {
+    if (!notesCommentStr) return [];
+    try {
+      const parsed = JSON.parse(notesCommentStr);
+      return Array.isArray(parsed?.Notes) ? parsed.Notes : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * parseMultipleJsonObjects
+   * OE Notes can store multiple JSON objects concatenated with commas in a
+   * single Note_Content field, e.g.  {...},{...},{...}
+   * This function tries several strategies to parse them into an array.
+   * Steps:
+   *   1. HTML-entity decode (handles &quot; etc. saved by Zoho rich-text editor)
+   *   2. Try base64 decode
+   *   3. Try direct JSON.parse (single object → wrap in array)
+   *   4. Wrap in [ ] and parse (multiple comma-separated objects)
+   */
+  function parseMultipleJsonObjects(raw) {
+    if (!raw) return [];
+
+    // Step 1 – HTML entity decode
+    let decoded = raw;
+    try {
+      const ta = document.createElement("textarea");
+      ta.innerHTML = raw;
+      decoded = ta.value;
+    } catch (_) {}
+
+    // Step 2 – base64 decode attempt
+    try {
+      const b64 = decodeBase64(decoded);
+      if (b64 && b64.trim().startsWith("{")) decoded = b64;
+    } catch (_) {}
+
+    // Step 3 – single JSON object
+    try {
+      const single = JSON.parse(decoded);
+      if (single && typeof single === "object" && !Array.isArray(single))
+        return [single];
+    } catch (_) {}
+
+    // Step 4 – multiple comma-separated objects
+    try {
+      return JSON.parse(`[${decoded}]`);
+    } catch (_) {}
+
+    // Last resort – try original string wrapped
+    try {
+      return JSON.parse(`[${raw}]`);
+    } catch (err) {
+      console.error("parseMultipleJsonObjects failed:", err);
+      return [];
+    }
+  }
+
+  /**
+   * resolveNoteIdsToMergedContent
+   * Given an array of Note IDs and a pre-built {id → Note_Content} map,
+   * fetches each content in order, base64-decodes if needed, and joins them
+   * with a double line-break separator into one HTML string.
+   */
+  // function resolveNoteIdsToMergedContent(noteIds, notesMap) {
+  //   if (!Array.isArray(noteIds) || noteIds.length === 0) return "";
+  //   const parts = noteIds
+  //     .map((id) => notesMap[String(id)])
+  //     .filter(Boolean)
+  //     .map((content) => decodeIfBase64(content));
+  //   return parts.join("<br/><br/>");
+  // }
+  // ── End of shared helpers ──────────────────────────────────────────────────
+
+function resolveNoteIdsToMergedContent(noteIds, notesMap) {
+  if (!Array.isArray(noteIds) || noteIds.length === 0) return "";
+
+  const rawParts = noteIds
+    .map((id) => notesMap[String(id)])
+    .filter(Boolean);
+
+  if (rawParts.length === 0) return "";
+
+  const mergedRaw = rawParts.join("");
+
+  return decodeIfBase64(mergedRaw);
+}
+
   useEffect(() => {
     setProgress((prevProgress) => (prevProgress >= 100 ? 0 : prevProgress + 2));
     const fetchData = async () => {
-      // var keys = await getrl_ext("Settings_Module","Attachments","CAM","API_Name");
-      // console.log(keys);
-      // for (let ati = 0; ati < keys.length; ati++) {
-      //     const attele = keys[ati];
-      //     const att_keys = ["File_Name","$file_id"];
-      //     if(checkKeys(attele,att_keys)){
-      //         console.log(attele["$file_id"]);
-      //         if(attele["File_Name"]=="report_keys.json"){
-      //             let downloaded_file = await download_file(attele["$file_id"]);
-      //             // report_keys = {...temp_report_keys};
-      //             report_keys = getType(downloaded_file)!="object"?JSON.parse(downloaded_file):downloaded_file;
-      //         }else if(attele["File_Name"]=="condition_keys.json"){
-      //             let downloaded_file = await download_file(attele["$file_id"]);
-      //             condition_keys = {...temp_condition_keys};
-      //             condition_keys = getType(downloaded_file)!="object"?JSON.parse(downloaded_file):downloaded_file;
-      //         }
-      //     }
-      // }
       maxColumns =
         report_keys && report_keys.table_data && report_keys.table_data.datalist
           ? getMaxColumns(report_keys.table_data.datalist)
@@ -236,7 +263,6 @@ export default function TableJS({
       try {
         var dataobject_copy = {};
         var constact_related = {};
-        // setSnackProps({ "msg": "Hi", "open": true, "severity": "info" });
         if (window.debugging) console.log("cur_rec_id: ", cur_record_id);
         const get_rec_res = await window.ZOHO.CRM.API.getRecord({
           Entity: "Accounts",
@@ -258,17 +284,12 @@ export default function TableJS({
             true,
             false
           );
-          //  window.ZOHO.CRM.API.getRelatedRecords({
-          //     Entity: "Accounts", RecordID: cur_record_id, RelatedList: "CIBIL", page: 1, per_page: 200, sort_order: "desc", sort_by: "Created_Time"
-          // });
-          // cibilobject = await makeaoject("CIBIL_Details", cIBILdata.data);
           cibilobject = cIBILdata;
           constact_related = { ...cibilobject, ...constact_related };
           account_object = { ...cibilobject, ...account_object };
         } catch (errr) {
           if (window.debugging) console.log("CIBIL", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -286,7 +307,6 @@ export default function TableJS({
         } catch (errr) {
           if (window.debugging) console.log("FI", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -304,7 +324,6 @@ export default function TableJS({
         } catch (errr) {
           if (window.debugging) console.log("FCU", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -327,7 +346,6 @@ export default function TableJS({
         } catch (errr) {
           if (window.debugging) console.log("FCU", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -345,7 +363,6 @@ export default function TableJS({
         } catch (errr) {
           if (window.debugging) console.log("Beneficiary_Owner", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -362,7 +379,6 @@ export default function TableJS({
         } catch (errr) {
           if (window.debugging) console.log("Send_Back", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -408,7 +424,6 @@ export default function TableJS({
         } catch (errr) {
           if (window.debugging) console.log("Attachments_and_Notes", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -422,12 +437,14 @@ export default function TableJS({
             sort_order: "desc",
             sort_by: "Created_Time",
           });
+
+          console.log("cdata.data ", cdata.data);
+          
           let makeaoject3 = { Notes: cdata.data };
           account_object = { ...makeaoject3, ...account_object };
         } catch (errr) {
           if (window.debugging) console.log("Notes", false);
         }
-        // setProgress(progress+1);
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
@@ -446,7 +463,6 @@ export default function TableJS({
                           "users",
                           la_data.Created_By.id
                         );
-                        //console.log("rcby ",la_data.Created_By.id,rcby);
                         if (rcby)
                           if (getType(rcby) === "object")
                             if (Object.keys(rcby).includes("profile"))
@@ -465,10 +481,12 @@ export default function TableJS({
         }
         let la_object = await makeaoject("recorddata", la_data);
 
+        // =====================================================================
+        // FETCH Overall_Eligibility
+        // =====================================================================
+        var oe_record_id = null;
+
         try {
-          // const data1 = await window.ZOHO.CRM.API.getRelatedRecords({
-          //     Entity: "Accounts", RecordID: cur_record_id, RelatedList: "Overall_Eligibility", page: 1, per_page: 200
-          // });
           const data1 = await getRelatedRecords(
             "Accounts",
             cur_record_id,
@@ -484,6 +502,14 @@ export default function TableJS({
                 recorddata: data1.Overall_Eligibility,
               });
               dataobject_copy = { ...makeaoject2, ...dataobject_copy };
+
+              // ✅ Capture the OE record id for Notes fetch later
+              const oe_rd = data1.Overall_Eligibility;
+              if (oe_rd) {
+                oe_record_id = oe_rd.id || oe_rd?.recorddata?.id || null;
+                console.log("Captured oe_record_id:", oe_record_id);
+              }
+
               if (Object.keys(data1.Overall_Eligibility).includes("Red_Flag")) {
                 let makeaoject_Red_Flag = await makeaoject(
                   "Red_Flag",
@@ -494,107 +520,211 @@ export default function TableJS({
                   ...constact_related,
                 };
               }
-              
-              // Fetch Notes from Overall_Eligibility for Internal User Comments fallback
-              try {
-                const overallEligibilityRecord = data1.Overall_Eligibility;
-                let overallEligibilityId = null;
-                
-                // Get the Overall_Eligibility record ID
-                // Structure can be: { recorddata: {...} } or direct record object
-                if (overallEligibilityRecord) {
-                  // Try recorddata.id first (when wrapped)
-                  if (overallEligibilityRecord.recorddata) {
-                    if (overallEligibilityRecord.recorddata.id) {
-                      overallEligibilityId = overallEligibilityRecord.recorddata.id;
-                    } else if (Array.isArray(overallEligibilityRecord.recorddata) && overallEligibilityRecord.recorddata.length > 0) {
-                      overallEligibilityId = overallEligibilityRecord.recorddata[0].id;
-                    }
-                  }
-                  
-                  // Try direct id
-                  if (!overallEligibilityId && overallEligibilityRecord.id) {
-                    overallEligibilityId = overallEligibilityRecord.id;
-                  }
-                  
-                  // Try nested structure
-                  if (!overallEligibilityId && typeof overallEligibilityRecord === "object") {
-                    const keys = Object.keys(overallEligibilityRecord);
-                    for (let key of keys) {
-                      if (key !== "recorddata" && overallEligibilityRecord[key]) {
-                        if (overallEligibilityRecord[key].id) {
-                          overallEligibilityId = overallEligibilityRecord[key].id;
-                          break;
-                        } else if (Array.isArray(overallEligibilityRecord[key]) && overallEligibilityRecord[key].length > 0) {
-                          if (overallEligibilityRecord[key][0].id) {
-                            overallEligibilityId = overallEligibilityRecord[key][0].id;
-                            break;
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-                
-                if (overallEligibilityId) {
-                  if (window.debugging) {
-                    console.log("Fetching Notes for Overall_Eligibility ID:", overallEligibilityId);
-                  }
-                  
-                  const overallEligibilityNotes = await window.ZOHO.CRM.API.getRelatedRecords({
-                    Entity: "Overall_Eligibility",
-                    RecordID: overallEligibilityId,
-                    RelatedList: "Notes",
-                    page: 1,
-                    per_page: 200,
-                    sort_order: "desc",
-                    sort_by: "Created_Time",
-                  });
-                  
-                  if (window.debugging) {
-                    console.log("Overall_Eligibility Notes response:", overallEligibilityNotes);
-                  }
-                  
-                  if (overallEligibilityNotes && overallEligibilityNotes.data && overallEligibilityNotes.data.length > 0) {
-                    // Store Notes similar to Accounts.Notes structure
-                    // Store at Overall_Eligibility.Notes (same level as Overall_Eligibility.recorddata)
-                    if (!dataobject_copy.Overall_Eligibility) {
-                      dataobject_copy.Overall_Eligibility = {};
-                    }
-                    
-                    // Store Notes array directly
-                    dataobject_copy.Overall_Eligibility.Notes = overallEligibilityNotes.data;
-                    
-                    if (window.debugging) {
-                      console.log("Fetched Notes from Overall_Eligibility:", overallEligibilityNotes.data.length);
-                      console.log("Sample Note:", overallEligibilityNotes.data[0]);
-                      console.log("Stored at dataobject_copy.Overall_Eligibility.Notes");
-                    }
-                  } else {
-                    if (window.debugging) {
-                      console.log("No Notes found for Overall_Eligibility");
-                    }
-                  }
-                } else {
-                  if (window.debugging) {
-                    console.log("Could not find Overall_Eligibility ID");
-                    console.log("Overall_Eligibility record structure:", overallEligibilityRecord);
-                  }
-                }
-              } catch (notesError) {
-                if (window.debugging) {
-                  console.log("Error fetching Notes from Overall_Eligibility:", notesError);
-                }
-              }
             }
           }
         } catch (errr) {
           if (window.debugging) console.log("Overall_Eligibility", false);
         }
-        // setProgress(progress+1);
+
         setProgress((prevProgress) =>
           prevProgress >= 100 ? 0 : prevProgress + 2
         );
+
+        // =====================================================================
+        // BUILD Accounts Notes lookup map  (id → Note_Content)
+        // Used by Appraiser Comments table to resolve Note IDs → content.
+        // =====================================================================
+        const accountsNotes = account_object.Notes || [];
+        const accountsNotesMap = {};
+        accountsNotes.forEach((n) => {
+          if (n && n.id) accountsNotesMap[String(n.id)] = n.Note_Content || "";
+        });
+        console.log("accountsNotesMap keys count:", Object.keys(accountsNotesMap).length);
+
+        // =====================================================================
+        // PROCESS BOTH COMMENT TABLES
+        //
+        // We have ONE branching decision point:
+        //   hasSubformRows = Appraiser_Comment subform count > 0
+        //
+        // ── SCENARIO 1 (hasSubformRows = true) ──────────────────────────────
+        //   Source: Overall_Eligibility.Appraiser_Comment subform rows
+        //
+        //   Appraiser Comments (Comments_Type === "Case Comments"):
+        //     Notes_Comment field = JSON {"Notes":["id1","id2",...]}
+        //     → extract IDs → match against Accounts Notes map
+        //     → merge content (decode base64 if needed) → ONE row per subform row
+        //
+        //   Internal User Comments (Comments_Type === "Internal User Comment"):
+        //     Notes_Comment field = direct HTML/base64 content (NOT note IDs)
+        //     → decode base64 if needed → ONE row per subform row
+        //
+        // ── SCENARIO 2 (hasSubformRows = false) ─────────────────────────────
+        //   Source: Overall_Eligibility CRM Notes (fetched fresh)
+        //   Each Note_Content = one or more JSON objects separated by commas.
+        //   → parseMultipleJsonObjects() → filter by Comments_Type → same logic
+        // =====================================================================
+
+        var appraiserCommentsMaster   = [];   // → injected as Appraiser_Comments_Master
+        var internalUserCommentsMaster = [];  // → injected as Internal_User_Comments_Master
+
+        if (oe_record_id) {
+          try {
+            const oe_rd_data      = dataobject_copy?.Overall_Eligibility?.recorddata;
+            const appraiserSubform = oe_rd_data?.Appraiser_Comment;
+            const hasSubformRows   = Array.isArray(appraiserSubform) && appraiserSubform.length > 0;
+
+            console.log("Appraiser_Comment subform count:", hasSubformRows ? appraiserSubform.length : 0);
+
+            if (hasSubformRows) {
+              // ─────────────────────────────────────────────────────────────
+              // SCENARIO 1 – subform rows are available
+              // ─────────────────────────────────────────────────────────────
+              console.log("SCENARIO 1: processing Appraiser_Comment subform");
+
+              appraiserSubform.forEach((row, ri) => {
+                // Normalise field name (API returns Comment_Type or Comments_Type)
+                const ctype = (row?.Comments_Type || row?.Comment_Type || "").trim();
+
+                if (ctype === "Case Comments") {
+                  // ── Appraiser Comments ──────────────────────────────────
+                  // Notes_Comment is a JSON reference: {"Notes":["id1",...]}
+                  const noteIds     = extractNoteIds(row.Notes_Comment || "");
+                  const mergedHtml  = resolveNoteIdsToMergedContent(noteIds, accountsNotesMap);
+
+                  console.log(`Subform[${ri}] Case Comments – noteIds:`, noteIds, "→ resolved:", !!mergedHtml);
+
+                  appraiserCommentsMaster.push({
+                    User_Name:     row.User_Name || "",
+                    Role:          row.Role      || "",
+                    Notes_Comment: mergedHtml,
+                    Comments_Type: "Case Comments",
+                  });
+
+                } else if (ctype === "Internal User Comment") {
+                  // ── Internal User Comments ──────────────────────────────
+                  // Notes_Comment is direct content (HTML or base64), NOT note IDs
+                  const rawContent  = row.Notes_Comment || "";
+                  const decodedContent = decodeIfBase64(rawContent);
+
+                  console.log(`Subform[${ri}] Internal User Comment – decoded:`, !!decodedContent);
+
+                  internalUserCommentsMaster.push({
+                    User_Name:     row.User_Name || "",
+                    Role:          row.Role      || "",
+                    Notes_Comment: decodedContent,
+                    Comments_Type: "Internal User Comment",
+                  });
+                }
+              });
+
+              console.log("SCENARIO 1 – Appraiser Comments:", appraiserCommentsMaster.length, "rows");
+              console.log("SCENARIO 1 – Internal User Comments:", internalUserCommentsMaster.length, "rows");
+
+            } else {
+              // ─────────────────────────────────────────────────────────────
+              // SCENARIO 2 – subform is empty; read from OE CRM Notes
+              // ─────────────────────────────────────────────────────────────
+              console.log("SCENARIO 2: Fetching OE CRM Notes for id:", oe_record_id);
+
+              const oeNotesResp = await window.ZOHO.CRM.API.getRelatedRecords({
+                Entity:      "Overall_Eligibility",
+                RecordID:    oe_record_id,
+                RelatedList: "Notes",
+                page:        1,
+                per_page:    200,
+                sort_order:  "asc",
+                sort_by:     "Created_Time",
+              });
+
+              const oeNotes = Array.isArray(oeNotesResp?.data) ? oeNotesResp.data : [];
+              console.log("OE Notes fetched:", oeNotes.length);
+
+              oeNotes.forEach((note, ni) => {
+                const rawContent = note?.Note_Content;
+                if (!rawContent) return;
+
+                // Each Note_Content may contain multiple JSON objects separated
+                // by commas.  parseMultipleJsonObjects handles all edge-cases.
+                const parsedObjects = parseMultipleJsonObjects(rawContent);
+
+                parsedObjects.forEach((parsed) => {
+                  if (!parsed || typeof parsed !== "object") return;
+
+                  const ctype = (parsed.Comments_Type || "").trim();
+
+                  if (ctype === "Case Comments") {
+                    // ── Appraiser Comments ────────────────────────────────
+                    const noteIds    = extractNoteIds(parsed.Notes_Comment);
+                    const mergedHtml = resolveNoteIdsToMergedContent(noteIds, accountsNotesMap);
+
+                    console.log(`OE Note[${ni}] Case Comments – noteIds:`, noteIds, "→ resolved:", !!mergedHtml);
+
+                    // Skip rows where we couldn't resolve any content
+                    if (!mergedHtml) return;
+
+                    appraiserCommentsMaster.push({
+                      User_Name:     parsed.User_Name || "",
+                      Role:          parsed.Role      || "",
+                      Notes_Comment: mergedHtml,
+                      Comments_Type: "Case Comments",
+                    });
+
+                  } else if (ctype === "Internal User Comment") {
+                    // ── Internal User Comments ────────────────────────────
+                    const rawComment    = parsed.Notes_Comment || "";
+                    const decodedComment = decodeIfBase64(rawComment);
+
+                    console.log(`OE Note[${ni}] Internal User Comment – decoded:`, !!decodedComment);
+
+                    if (!decodedComment) return;
+
+                    internalUserCommentsMaster.push({
+                      User_Name:     parsed.User_Name || "",
+                      Role:          parsed.Role      || "",
+                      Notes_Comment: decodedComment,
+                      Comments_Type: "Internal User Comment",
+                    });
+                  }
+                });
+              });
+
+              console.log("SCENARIO 2 – Appraiser Comments:", appraiserCommentsMaster.length, "rows");
+              console.log("SCENARIO 2 – Internal User Comments:", internalUserCommentsMaster.length, "rows");
+            }
+
+          } catch (oeErr) {
+            console.error("Comments fetch/process error:", oeErr);
+          }
+        } else {
+          console.warn("oe_record_id is null – cannot fetch OE-based comments");
+        }
+
+        // =====================================================================
+        // INJECT processed arrays into dataobject_copy
+        // These become the data source for the two repeating tables in
+        // report_keys.js (repeat_criteria.module points to these keys).
+        //
+        //   Appraiser_Comments_Master   → table: Appraiser Comments
+        //   Internal_User_Comments_Master → table: Internal User Comments
+        //
+        // Each array element shape:  { User_Name, Role, Notes_Comment, Comments_Type }
+        // =====================================================================
+        if (!dataobject_copy.Appraiser_Comments_Master) {
+          dataobject_copy.Appraiser_Comments_Master = {};
+        }
+        dataobject_copy.Appraiser_Comments_Master.recorddata = appraiserCommentsMaster;
+
+        if (!dataobject_copy.Internal_User_Comments_Master) {
+          dataobject_copy.Internal_User_Comments_Master = {};
+        }
+        dataobject_copy.Internal_User_Comments_Master.recorddata = internalUserCommentsMaster;
+
+        console.log(
+          "Injected Appraiser_Comments_Master:",       appraiserCommentsMaster,
+          "| Internal_User_Comments_Master:", internalUserCommentsMaster
+        );
+
         try {
           const cdata = await window.ZOHO.CRM.API.getRelatedRecords({
             Entity: "Accounts",
@@ -628,7 +758,6 @@ export default function TableJS({
             ...{ Bank_Details: { Basic_details: Basic_detail } },
             ...account_object,
           };
-          //account_object = { ...{ "Bank_Details": makeaoject_app.Bank_Details_rec }, ...account_object };
           account_object = { ...la_object, ...account_object };
           const makeaoject1 = await makeaoject("Accounts", account_object);
           dataobject_copy = { ...makeaoject1, ...dataobject_copy };
@@ -641,79 +770,64 @@ export default function TableJS({
           if (window.debugging) console.log("Contacts", errr);
         }
 
-          // ---------- COE COMMENTS + NOTES MERGE LOGIC Start ----------
+        // ---------- COE COMMENTS + NOTES MERGE LOGIC Start ----------
 
-               
+        console.log("root 1");
+        function updateCommentsFromNotes(dataobject_copy, commentKey) {
+          if (!dataobject_copy) return;
 
-          console.log("root 1");
-          async function updateCommentsFromNotes(dataobject_copy, commentKey) {
-            if (!dataobject_copy) return;
+          const commentStr =
+            dataobject_copy?.Accounts?.recorddata?.[commentKey];
 
-            const commentStr =
-              dataobject_copy?.Accounts?.recorddata?.[commentKey];
+          const notesArray = dataobject_copy?.Accounts?.Notes;
 
-            let notesArray = dataobject_copy?.Accounts?.Notes;
+          if (!commentStr || !Array.isArray(notesArray)) return;
 
-            if (!commentStr) return;
-
-            if (!Array.isArray(notesArray)) {
-              const accId = dataobject_copy?.Accounts?.recorddata?.id;
-              if (accId) {
-                notesArray = await fetchNotesForAccount(accId);
-              }
-            }
-
-            if (!Array.isArray(notesArray)) return;
-
-            let parsed;
-            try {
-              parsed = JSON.parse(commentStr);
-            } catch {
-              return; // not valid JSON, skip update
-            }
-
-            if (!Array.isArray(parsed.Notes)) return;
-
-            const updatedComments = [];
-
-            parsed.Notes.forEach((noteId) => {
-              const matchedNote = notesArray.find(
-                (note) => String(note.id) === String(noteId)
-              );
-
-              if (matchedNote?.Note_Content) {
-                const decodedContent = decodeHtml(matchedNote.Note_Content);
-                updatedComments.push(decodedContent);
-              }
-            });
-
-            if (updatedComments.length > 0) {
-              dataobject_copy.Accounts.recorddata[commentKey] =
-                updatedComments.join("<br><br>");
-            }
+          let parsed;
+          try {
+            parsed = JSON.parse(commentStr);
+          } catch {
+            return;
           }
 
-          await Promise.all([
-            "COE_Comments",
-            "BCOM_Comments",
-            "ACOM_Comments",
-            "RCOM_Comments",
-            "ZCOM_Comments",
-            "NCM_Comments",
-            "CH_Comments",
-          ].map((commentKey) => updateCommentsFromNotes(dataobject_copy, commentKey)));
-         
+          if (!Array.isArray(parsed.Notes)) return;
 
-// ---------- NOTES MERGE LOGIC END ----------
+          const updatedComments = [];
+
+          parsed.Notes.forEach(noteId => {
+            const matchedNote = notesArray.find(
+              note => String(note.id) === String(noteId)
+            );
+
+            if (matchedNote?.Note_Content) {
+              const decodedContent = decodeHtml(matchedNote.Note_Content);
+              updatedComments.push(decodedContent);
+              console.log("decoded Note_Content:", decodedContent);
+            }
+          });
+
+          if (updatedComments.length > 0) {
+            dataobject_copy.Accounts.recorddata[commentKey] =
+              updatedComments.join("<br><br>");
+          }
+        }
+
+        [
+          "COE_Comments",
+          "BCOM_Comments",
+          "ACOM_Comments",
+          "RCOM_Comments",
+          "ZCOM_Comments",
+          "NCM_Comments",
+          "CH_Comments"
+        ].forEach(commentKey => {
+          updateCommentsFromNotes(dataobject_copy, commentKey);
+        });
+
+        // ---------- NOTES MERGE LOGIC END ----------
 
         setdataobject(dataobject_copy);
         window.data_object = dataobject_copy;
-        // window.ZOHO.CRM.CONFIG.getCurrentUser().then(function (user_data) {
-        //     const profile = user_data.users[0].profile.name;
-        // }).catch(e => {
-        //     //console.log("catch in getCurrentUser:", e);
-        // });
-        // setProgress(100);
         setProgress((prevProgress) => (prevProgress >= 100 ? 95 : 95));
       } catch (errr) {
         if (window.debugging) console.log("Accounts Overall", false);
@@ -721,6 +835,7 @@ export default function TableJS({
     };
     fetchData();
   }, []);
+
   async function getrecord(parent_module, parent_id, withsubform) {
     var related_out = {};
     try {
@@ -766,11 +881,8 @@ export default function TableJS({
     }
     return related_out;
   }
+
   async function download_file(file_id) {
-    // const file = await window.ZOHO.CRM.CONNECTION.invoke("zohocrmall", {
-    //     "method": "GET", "url": "https://www.zohoapis.in/crm/v6/files?id=" + file_id,
-    //     "param_type": 1,
-    // });
     var config = {
       id: file_id,
     };
@@ -778,6 +890,7 @@ export default function TableJS({
     console.log("file", file);
     return JSON.parse(await file.text());
   }
+
   async function getrl_ext(parent_module, rl_name, parent_id, ext_name) {
     var related_out = {};
     try {
@@ -910,14 +1023,15 @@ export default function TableJS({
     }
     return related_list_out;
   }
+
   const isDateColumn = (val) => {
     return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+\d{2}:\d{2}$/.test(val);
   };
+
   const dynamicSort = async (keys, order = "asc") => {
     return function (a, b) {
       let result = 0;
       for (let key of keys) {
-        // Check if the key corresponds to a date column
         if (isDateColumn(a[key])) {
           const dateA = new Date(a[key]);
           const dateB = new Date(b[key]);
@@ -932,6 +1046,7 @@ export default function TableJS({
       return order === "desc" ? -result : result;
     };
   };
+
   const deduplicate = (array, key, alter_key = "id") => {
     var out = {};
     array.forEach((obb) => {
@@ -958,6 +1073,7 @@ export default function TableJS({
     });
     return out_array;
   };
+
   const internal_dedupe = async (pan, appPhone, appMobile, app_no) => {
     var output_array = [];
     try {
@@ -984,13 +1100,41 @@ export default function TableJS({
       var guaraPhoneINP = [];
       var guaraPhoneReject = [];
 
-        // notes merge handled by shared helpers (fetchNotesForAccount + mergeCommentWithNotes)
+      //=================== NOTES MERGE LOGIC Start ================
 
-    //======================== NOTES MERGE LOGIC END ========================
+      function mergeCommentWithNotes(commentStr, notesArray) {
+        if (!commentStr || !Array.isArray(notesArray)) return commentStr;
+
+        let parsed;
+        try {
+          parsed = JSON.parse(commentStr);
+        } catch {
+          return commentStr;
+        }
+
+        if (!Array.isArray(parsed.Notes)) return commentStr;
+
+        const contents = [];
+
+        parsed.Notes.forEach(noteId => {
+          const matchedNote = notesArray.find(
+            note => String(note.id) === String(noteId)
+          );
+
+          if (matchedNote?.Note_Content) {
+            const decodedContent = decodeHtml(matchedNote.Note_Content);
+            contents.push(decodedContent);
+          }
+        });
+
+        return contents.length > 0
+          ? contents.join("<br><br>")
+          : commentStr;
+      }
+
+      //======================== NOTES MERGE LOGIC END ========================
 
       while (flag == true) {
-        //console.log("sts1", count);
-        //======================== NOTES MERGE LOGIC START ========================
         var coqlquery = {
           select_query:
             "select Account_Name.id,Account_Name.Application_Stage,Account_Name.Rejected_Stage,Account_Name.Loan_Application_No,Account_Name.Loan_ID_LMS,Account_Name.Constitution_Type,Account_Name.Account_Name,Account_Name.Created_Time,Account_Name.Entity_PAN,Account_Name.Disbursal_Date_and_Time,Account_Name.Date_of_Birth,Account_Name.Date_of_Incorporation_Inception,Account_Name.Phone,Account_Name.Loan_Product_Type,Account_Name.Requested_Loan_Amount,Account_Name.Product_Program,Account_Name.Sanctioned_Loan_Amount,Account_Name.Sanctioned_Tenure,Account_Name.Sanctioned_ROI,Account_Name.Total_EMI,Account_Name.Applicant_Consumer_Cibil_Score,Account_Name.COE_Comments,Account_Name.ACOM_Comments,Account_Name.BCOM_Comments,Account_Name.CH_Comments,Account_Name.NCM_Comments,Account_Name.RCOM_Comments,Account_Name.ZCOM_Comments,Applicants_Type,Co_Applicant_Name,Co_App_Date_of_Birth,CIBIL_Score,Date_of_Incorporation_Inception,Mobile_No,Co_App_PAN_No,Guarantor_Name,Guarantor_Date_of_Birth,Guarantor_PAN_No,Account_Name.Rejection_reason.Name,Account_Name.Rejected_Date_and_Tisme,Account_Name.Rejected_By,Account_Name.Rejected_Comments from Contacts where (((((Applicant_PAN_No='" +
@@ -1010,19 +1154,16 @@ export default function TableJS({
             ",200",
         };
 
-        //======================== NOTES MERGE LOGIC END ========================
         var req_data = {
           parameters: coqlquery,
           method: "POST",
           url: "https://www.zohoapis.in/crm/v5/coql",
         };
         var dummyArr = [];
-
         var reLenth = 0;
 
         await window.ZOHO.CRM.CONNECTION.invoke("zohocrmall", req_data).then(
           async function (loan_applications) {
-            //console.log("main", loan_applications)
             flag = false;
             if (loan_applications) {
               if (getType(loan_applications) === "object") {
@@ -1068,27 +1209,47 @@ export default function TableJS({
                             }
                             var result =
                               loan_applications.details.statusMessage.data;
-                            //console.log(coqlStatus);
-                            //console.log("sts", count)
                             var d = result.length;
-                            //console.log("result", result);
                             if (result.length > 0) {
                               reLenth = reLenth + result.length;
-                                            // Notes merge: fetch normalized notes via shared helper
-                                            for (var i = 0; i < result.length; i++) {
-                                            var local_object = { ...result[i] };
+                              const notesCache = {};
+                              for (var i = 0; i < result.length; i++) {
+                                var local_object = { ...result[i] };
 
-                                            let notesArray = [];
-                                            const accId = result[i]["Account_Name.id"];
+                                let notesArray = [];
+                                const accId = result[i]["Account_Name.id"];
 
-                                            if (accId) {
-                                              notesArray = await fetchNotesForAccount(accId);
-                                            }
+                                if (accId) {
+                                  if (!notesCache[accId]) {
+                                    const NotesResp = await getRelatedRecords(
+                                      "Accounts",
+                                      accId,
+                                      "Notes",
+                                      "Notes",
+                                      false,
+                                      false
+                                    );
 
-                                            local_object["COE_Comments"] = mergeCommentWithNotes(
-                                              result[i]["Account_Name.COE_Comments"],
-                                              notesArray
-                                            );
+                                    let extractedNotes = [];
+
+                                    if (Array.isArray(NotesResp?.data)) {
+                                      extractedNotes = NotesResp.data;
+                                    } else if (Array.isArray(NotesResp?.Notes?.data)) {
+                                      extractedNotes = NotesResp.Notes.data;
+                                    } else if (Array.isArray(NotesResp?.Notes)) {
+                                      extractedNotes = NotesResp.Notes;
+                                    }
+
+                                    notesCache[accId] = extractedNotes;
+                                  }
+
+                                  notesArray = notesCache[accId];
+                                }
+
+                                local_object["COE_Comments"] = mergeCommentWithNotes(
+                                  result[i]["Account_Name.COE_Comments"],
+                                  notesArray
+                                );
 
                                 local_object["Loan_Application_No"] =
                                   result[i]["Account_Name.Loan_Application_No"];
@@ -1106,12 +1267,8 @@ export default function TableJS({
                                   result[i]["Account_Name.Entity_PAN"];
                                 local_object["Date_of_Birth"] =
                                   result[i]["Account_Name.Date_of_Birth"];
-                                local_object[
-                                  "Date_of_Incorporation_Inception"
-                                ] =
-                                  result[i][
-                                    "Account_Name.Date_of_Incorporation_Inception"
-                                  ];
+                                local_object["Date_of_Incorporation_Inception"] =
+                                  result[i]["Account_Name.Date_of_Incorporation_Inception"];
                                 local_object["Phone"] =
                                   result[i]["Account_Name.Phone"];
                                 local_object["Loan_Product_Type"] =
@@ -1119,17 +1276,11 @@ export default function TableJS({
                                 local_object["Product_Program"] =
                                   result[i]["Account_Name.Product_Program"];
                                 local_object["Requested_Loan_Amount"] =
-                                  result[i][
-                                    "Account_Name.Requested_Loan_Amount"
-                                  ];
+                                  result[i]["Account_Name.Requested_Loan_Amount"];
                                 local_object["Sanctioned_Loan_Amount"] =
-                                  result[i][
-                                    "Account_Name.Sanctioned_Loan_Amount"
-                                  ];
+                                  result[i]["Account_Name.Sanctioned_Loan_Amount"];
                                 local_object["Rejection_reason"] =
-                                  result[i][
-                                    "Account_Name.Rejection_reason.Name"
-                                  ];
+                                  result[i]["Account_Name.Rejection_reason.Name"];
                                 local_object["Sanctioned_Tenure"] =
                                   result[i]["Account_Name.Sanctioned_Tenure"];
                                 local_object["Sanctioned_ROI"] =
@@ -1137,11 +1288,7 @@ export default function TableJS({
                                 local_object["Total_EMI"] =
                                   result[i]["Account_Name.Total_EMI"];
                                 local_object["Applicant_Consumer_Cibil_Score"] =
-                                  result[i][
-                                    "Account_Name.Applicant_Consumer_Cibil_Score"
-                                  ];
-                                // local_object["COE_Comments"] =
-                                  // result[i]["Account_Name.COE_Comments"];
+                                  result[i]["Account_Name.Applicant_Consumer_Cibil_Score"];
                                 local_object["BCOM_Comments"] =
                                   result[i]["Account_Name.BCOM_Comments"];
                                 local_object["ACOM_Comments"] =
@@ -1156,79 +1303,13 @@ export default function TableJS({
                                   result[i]["Account_Name.CH_Comments"];
 
                                 output_array.push(local_object);
-                                /*if (result[i]["Account_Name.Application_Stage"] == "LMS") {
-                                                                if (result[i]["Account_Name.Entity_PAN"] == pan && result[i].Applicants_Type == "Applicant") {
-                                                                    //console.log(result[i]["Account_Name.Loan_Application_No"])
-                                                                    appPanlms.push(result[i]);
-                                                                }
-                                                                else if (result[i].Co_App_PAN_No == pan && result[i].Applicants_Type == "Co-applicant") {
-                                                                    co_appPanlms.push(result[i]);
-                                                                }
-                                                                else if (result[i].Guarantor_PAN_No == pan && result[i].Applicants_Type == "Guarantor") {
-                                                                    guaraPanlms.push(result[i]);
-                                                                }
-                                                                if (result[i]["Account_Name.Phone"] == appPhone && result[i].Applicants_Type == "Applicant") {
-                                                                    appPhonelms.push(result[i]);
-                                                                }
-                                                                else if (result[i].Mobile_No == appMobile && result[i].Applicants_Type == "Co-applicant") {
-                                                                    co_appPhonelms.push(result[i]);
-                                                                }
-                                                                else if (result[i].Mobile_No == appMobile && result[i].Applicants_Type == "Guarantor") {
-                                                                    guaraPhonelms.push(result[i]);
-                                                                }
-                                                            }
-                                                            else if (result[i]["Account_Name.Application_Stage"] == "Rejected" || result[i]["Account_Name.Application_Stage"] == "Dropped" || result[i]["Account_Name.Application_Stage"] == "Closed") {
-                                                                if (result[i]["Account_Name.Entity_PAN"] == pan && result[i].Applicants_Type == "Applicant") {
-                                                                    appPanReject.push(result[i]);
-                                                                }
-                                                                else if (result[i].Co_App_PAN_No == pan && result[i].Applicants_Type == "Co-applicant") {
-                                                                    co_appPanReject.push(result[i]);
-                                                                }
-                                                                else if (result[i].Guarantor_PAN_No == pan && result[i].Applicants_Type == "Guarantor") {
-                                                                    guaraPanReject.push(result[i]);
-                                                                }
-                                                                if (result[i]["Account_Name.Phone"] == appPhone && result[i].Applicants_Type == "Applicant") {
-                                                                    appPhoneReject.push(result[i]);
-                                                                }
-                                                                else if (result[i].Mobile_No == appMobile && result[i].Applicants_Type == "Co-applicant") {
-                                                                    co_appPhoneReject.push(result[i]);
-                                                                }
-                                                                else if (result[i].Mobile_No == appMobile && result[i].Applicants_Type == "Guarantor") {
-                                                                    guaraPhoneReject.push(result[i]);
-                                                                }
-                                                            }
-                                                            else {
-                                                                if (result[i]["Account_Name.Entity_PAN"] == pan && result[i].Applicants_Type == "Applicant") {
-                                                                    appPanINP.push(result[i]);
-                                                                }
-                                                                else if (result[i].Co_App_PAN_No == pan && result[i].Applicants_Type == "Co-applicant") {
-                                                                    //console.log("ji", result[i]["Account_Name.Loan_Application_No"])
-                                                                    co_appPanINP.push(result[i]);
-                                                                }
-                                                                else if (result[i].Guarantor_PAN_No == pan && result[i].Applicants_Type == "Guarantor") {
-                                                                    guaraPanINP.push(result[i]);
-                                                                }
-                                                                if (result[i]["Account_Name.Phone"] == appPhone && result[i].Applicants_Type == "Applicant") {
-                                                                    appPhoneINP.push(result[i]);
-                                                                }
-                                                                else if (result[i].Mobile_No == appMobile && result[i].Applicants_Type == "Co-applicant") {
-                                                                    co_appPhoneINP.push(result[i]);
-                                                                }
-                                                                else if (result[i].Mobile_No == appMobile && result[i].Applicants_Type == "Guarantor") {
-                                                                    guaraPhoneINP.push(result[i]);
-                                                                }
-                                                            }*/
                               }
                             }
-                            //Increase the Limit for coql -------------------
-
                             if (coqlStatus == true) {
                               flag = true;
                               count = count + 200;
-                              //console.log(count, "ji");
                               for (var j = 0; j <= result.length; j++) {
                                 dummyArr.push("hi", result[j]);
-                                // flag = false;
                               }
                             }
                           }
@@ -1242,29 +1323,6 @@ export default function TableJS({
           }
         );
       }
-      // internal_dedupe_out["app_Pan_lms"]=appPanlms;
-      // internal_dedupe_out["app_Pan_INP"]=appPanINP;
-      // internal_dedupe_out["app_Pan_Reject"]=appPanReject;
-
-      // internal_dedupe_out["app_Phone_lms"]=appPhonelms;
-      // internal_dedupe_out["app_Phone_INP"]=appPhoneINP;
-      // internal_dedupe_out["app_Phone_Reject"]=appPhoneReject;
-
-      // internal_dedupe_out["co_app_Pan_lms"]=co_appPanlms;
-      // internal_dedupe_out["co_app_Pan_INP"]=co_appPanINP;
-      // internal_dedupe_out["co_app_Pan_Reject"]=co_appPanReject;
-
-      // internal_dedupe_out["co_app_Phone_lms"]=co_appPhonelms;
-      // internal_dedupe_out["co_app_Phone_INP"]=co_appPhoneINP;
-      // internal_dedupe_out["co_app_Phone_Reject"]=co_appPhoneReject;
-
-      // internal_dedupe_out["guara_Pan_lms"]=guaraPanlms;
-      // internal_dedupe_out["guara_Pan_INP"]=guaraPanINP;
-      // internal_dedupe_out["guara_Pan_Reject"]=guaraPanReject;
-
-      // internal_dedupe_out["guara_Phone_lms"]=guaraPhonelms;
-      // internal_dedupe_out["guara_Phone_INP"]=guaraPhoneINP;
-      // internal_dedupe_out["guara_Pan_INP"]=guaraPanINP;
       output_array = deduplicate(
         output_array,
         "Loan_Application_No",
@@ -1290,7 +1348,7 @@ export default function TableJS({
   };
 
   async function processCdata(cdata, constact_relateds) {
-    let makeaoject_local = {}; // Initialize the result object
+    let makeaoject_local = {};
     let Employment_Details_rec = [];
     let Bank_Details_rec = [];
     let co_app_count = 1;
@@ -1461,7 +1519,6 @@ export default function TableJS({
           }
         }
       }
-
       if (Object.keys(constact_relateds).includes("Fraud_Control_Unit_1")) {
         let Fraud_Control_Unit_1 = constact_relateds.Fraud_Control_Unit_1;
         if (Fraud_Control_Unit_1) {
@@ -1632,7 +1689,7 @@ export default function TableJS({
                 } catch (errr) {
                   if (window.debugging) console.log("Bank_Details", errr);
                 }
-                // setProgress(progress+progress_for_per_contact);
+
                 setProgress((prevProgress) =>
                   prevProgress >= 100
                     ? 0
@@ -1651,7 +1708,6 @@ export default function TableJS({
                 } catch (errr) {
                   if (window.debugging) console.log("Financial_Analysis", errr);
                 }
-                // setProgress(progress+progress_for_per_contact);
                 setProgress((prevProgress) =>
                   prevProgress >= 100
                     ? 0
@@ -1672,7 +1728,6 @@ export default function TableJS({
                 } catch (errr) {
                   if (window.debugging) console.log("Image_Capture", errr);
                 }
-                // setProgress(progress+progress_for_per_contact);
                 setProgress((prevProgress) =>
                   prevProgress >= 100
                     ? 0
@@ -1718,7 +1773,6 @@ export default function TableJS({
                 } catch (errr) {
                   if (window.debugging) console.log("Employment_Details", errr);
                 }
-                // setProgress(progress+progress_for_per_contact);
                 setProgress((prevProgress) =>
                   prevProgress >= 100
                     ? 0
@@ -1738,7 +1792,6 @@ export default function TableJS({
                   if (window.debugging) console.log("Applicants_Details", errr);
                 }
 
-                // setProgress(progress+progress_for_per_contact);
                 setProgress((prevProgress) =>
                   prevProgress >= 100
                     ? 0
@@ -1811,7 +1864,6 @@ export default function TableJS({
                     applicant_data
                   );
                 }
-                // setProgress(progress+progress_for_per_contact);
                 setProgress((prevProgress) =>
                   prevProgress >= 100
                     ? 0
@@ -1825,7 +1877,6 @@ export default function TableJS({
       }
     }
 
-    //console.log("Final makeaoject_local:", makeaoject_local);
     let processCdata_out = {
       processCdata: makeaoject_local,
       Employment_Details_rec: Employment_Details_rec,
@@ -1838,13 +1889,10 @@ export default function TableJS({
     if (reason === "clickaway") {
       return;
     }
-
-    // setSnackProps({ "msg": "", "open": false, "severity": "" });
   };
 
   const getMaxColumns = (data) => {
     let maxColumns = 0;
-    // //console.log("getMaxColumns_data",data);
     data.forEach((row) => {
       if (Object.keys(row).includes("data")) {
         const numColumns = Object.keys(row.data).length;
@@ -1853,7 +1901,6 @@ export default function TableJS({
         }
       }
     });
-
     return maxColumns;
   };
 
@@ -1872,24 +1919,19 @@ export default function TableJS({
   };
 
   const makeaoject = async (mod, data) => {
-    // Create a new object based on the existing state object
     const updatedObject = { ...dataobject };
-    ////console.log("updatedObject _ 1",updatedObject);
-    // Iterate over the keys of the data object and update the updatedObject
     Object.keys(data).forEach((dkey) => {
       updatedObject[mod] = { ...updatedObject[mod], [dkey]: data[dkey] };
     });
-    ////console.log("updatedObject _ 2",updatedObject);
-    // Update the state with the updatedObject
-    ////console.log("dataobject : ", updatedObject);
-    // setdataobject(updatedObject);
     return updatedObject;
   };
+
   const uniqueValues = (array) => {
     let map = new Map();
     array.forEach((value) => map.set(value, value));
     return [...map.values()];
   };
+
   var print_log = 0;
 
   const process_condition = (cond_act, d_f_cond) => {
@@ -1991,27 +2033,15 @@ export default function TableJS({
         tempcv = "false";
       }
     } else if (cond_act.operator === "not_contains") {
-      // if (d_f_cond) {
-      // } else {
-      //   tempcv = "true";
-      // }
-        //============= NOTES MERGE CONTENT START ==============
-
-
-            if (d_f_cond) {
-              if ( d_f_cond.toLowerCase().includes(cond_act.value.toLowerCase())){
-
-                  console.log("");
-                  
-                  tempcv = "false";
-              }else{
-                  tempcv = "true";
-              }
-          } else {
-              tempcv = "true";
-          }
-
-          //============= NOTES MERGE CONTENT END ==============
+      if (d_f_cond) {
+        if (d_f_cond.toLowerCase().includes(cond_act.value.toLowerCase())) {
+          tempcv = "false";
+        } else {
+          tempcv = "true";
+        }
+      } else {
+        tempcv = "true";
+      }
     } else {
       tempcv = "false";
     }
@@ -2024,12 +2054,6 @@ export default function TableJS({
     sub_mod_key = ""
   ) => {
     try {
-      if (
-        report_keys_condition ===
-        "(((c14_ && c3_) || (c15_ && FINANCIAL)) && (re_FSA ||re_GST))"
-      ) {
-        //console.log("report_keys_condition",report_keys_condition)
-      }
       if (window.debugging)
         console.log(
           "operate_conditions ",
@@ -2118,9 +2142,6 @@ export default function TableJS({
           }
         }
       } else {
-        if (report_keys_condition === "individual_without_sole") {
-          //console.log("report_keys_condition",report_keys_condition)
-        }
         const act_condition = condition_keys[report_keys_condition];
         const hasCondition = act_condition.condition_list;
         if (window.debugging)
@@ -2143,7 +2164,6 @@ export default function TableJS({
                   dataobject,
                   "data"
                 );
-                ////console.log(report_keys_condition, " cond_act.module",cond_act.module,datamap,"data","moduleHandling ",module_data);
               } else {
                 if (cond_act.module.startsWith("Contacts")) {
                   if (cond_act.module.includes(".")) {
@@ -2151,7 +2171,6 @@ export default function TableJS({
                     cond_act.module
                       .split(".")
                       .forEach((k_module, k_m_index) => {
-                        // //console.log("k_m_index",k_m_index);
                         if (k_m_index == 0) {
                           if (sub_mod_key === undefined || sub_mod_key === "") {
                             k_m_temp = k_module;
@@ -2277,12 +2296,6 @@ export default function TableJS({
             }
           }
         });
-        // if(con_keys.some(element => c_pattern.includes(element))){
-        //     if(!c_pattern.includes(report_keys_condition)){
-        //         c_pattern = operate_conditions(c_pattern,datamap,sub_mod_key).toString();
-        //         c_pattern = c_pattern;
-        //     }
-        // }
         Object.keys(out_condition).map((out_c_data) => {
           c_pattern = replaceAllOccurrences(
             c_pattern,
@@ -2307,13 +2320,14 @@ export default function TableJS({
         );
     }
   };
+
   const getMaxEmptyCells = (row, currentKey, maxColumns) => {
-    let count = 1; // Start with at least 1 colSpan (for current cell)
+    let count = 1;
     let nextKey = currentKey;
 
     while (
-      count < maxColumns && // Limit the count to maxColumns
-      row[nextKey] === undefined && // Continue while the nextKey is undefined
+      count < maxColumns &&
+      row[nextKey] === undefined &&
       nextKey.startsWith("col")
     ) {
       count++;
@@ -2323,17 +2337,18 @@ export default function TableJS({
 
     return count;
   };
+
   const replaceAllOccurrences = (inputString, targetChar, replacementChar) => {
     const escapedChar = targetChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const regex = new RegExp(escapedChar, "g");
     return inputString.replace(regex, replacementChar);
   };
+
   const moduleHandling = (key_module, datamap, type = "data") => {
     var mod_out = "";
     if (key_module.includes(".")) {
       if (type === "data") {
         let tempval = datamap;
-        ////console.log(tempval);
         var km_len = key_module.split(".").length;
         var km_len_f = km_len;
         key_module.split(".").forEach((mod) => {
@@ -2360,7 +2375,6 @@ export default function TableJS({
             if (key_module.includes(".")) {
               if (type === "data") {
                 let tempval = datamap;
-                ////console.log(tempval);
                 var km_len = key_module.split(".").length;
                 var km_len_f = km_len;
                 key_module.split(".").forEach((mod) => {
@@ -2385,6 +2399,7 @@ export default function TableJS({
     }
     return mod_out;
   };
+
   const module_key = (keyss, sub_mod_key) => {
     if (!sub_mod_key) {
       var keyss_module = keyss.module;
@@ -2394,7 +2409,6 @@ export default function TableJS({
           if (keyss.module.includes(".")) {
             var k_m_temp = "";
             keyss.module.split(".").forEach((k_module, k_m_index) => {
-              // //console.log("k_m_index",k_m_index);
               if (k_m_index == 0) {
                 k_m_temp = k_module + "." + sub_mod_key;
               } else {
@@ -2412,14 +2426,15 @@ export default function TableJS({
     }
     return keyss_module;
   };
+
   function removeLastOccurrence(str, substr) {
     const index = str.lastIndexOf(substr);
     if (index === -1) {
       return str;
     }
-
     return str.slice(0, index) + str.slice(index + substr.length);
   }
+
   function listsAreEqual(list1, list2) {
     if (list1.length !== list2.length) {
       return false;
@@ -2433,13 +2448,7 @@ export default function TableJS({
     }
     return true;
   }
-  // const API_execution = (api_object) =>{
-  //     let api_keys = Object.keys(api_object);
-  //     let option1 = ["endpoint","type",""]
-  //     if(api_keys.includes("")){
 
-  //     }
-  // }
   maxColumns =
     report_keys && report_keys.table_data && report_keys.table_data.datalist
       ? getMaxColumns(report_keys.table_data.datalist)
@@ -2448,11 +2457,11 @@ export default function TableJS({
     report_keys && report_keys.table_data && report_keys.table_data.details
       ? { details: report_keys.table_data.details }
       : {};
+
   const cellHandling = (keyss, idx, sub_mod_key, datamap) => {
     let cellHandling_out = {};
     let conditionc = true;
     let keyss_module = module_key(keyss, sub_mod_key);
-    //console.log("keyss_module",keyss.module,keyss_module);
     if (Object.keys(keyss).includes("condition")) {
       const report_keys_condition = keyss.condition;
       if (!sub_mod_key) {
@@ -2540,19 +2549,6 @@ export default function TableJS({
             )
           ) {
             var module_data = moduleHandling(keyss_module, datamap, "data");
-            var sunform_row = {};
-            // sunform_data.forEach((sf_data) => {
-            //   if (Object.keys(keyss.subform).includes("condition")) {
-            //     if (operate_conditions(keyss.subform.condition, sf_data)) {
-            //       sunform_row = sf_data;
-            //     }
-            //   } else {
-            //     sunform_row = sf_data;
-            //   }
-            // });
-            // if (Object.keys(sunform_row).includes(keyss.field)) {
-            //   cellContent = sunform_row[keyss.field];
-            // }
             cellContent =
               module_data?.[keyss.field]?.[keyss.subform.index]?.[
                 keyss.subform.name
@@ -2585,9 +2581,7 @@ export default function TableJS({
         localcellContent = datamap[keyss.field];
       }
       if (localcellContent) {
-        // cellContent = (<PreviewImage file_obj={localcellContent} />);
         cellContent = <Preview_Image1 file_obj={localcellContent} />;
-        // cellContent = (<Preview_Image1 file_obj={localcellContent} />);
       } else {
         cellContent = <div></div>;
       }
@@ -2620,7 +2614,7 @@ export default function TableJS({
                         } else if (Object.keys(ofk).includes("value")) {
                           cctemp = ofk?.value;
                           console.log("cctemp from value", cctemp);
-                        }else{
+                        } else {
                           cctemp = cellHandling(
                             ofk,
                             idx,
@@ -2661,7 +2655,6 @@ export default function TableJS({
           if (cellContent.toString().toLowerCase().includes("nan"))
             cellContent = "";
     } else {
-      ////console.log(Object.keys(dataobject),"______",moduleHandling(keyss_module,"data"));
       let opt = 1;
       if (getType(keyss.field) === "string") {
         if (keyss.field.includes(".")) {
@@ -2829,10 +2822,7 @@ export default function TableJS({
               cellContent = datamap[keyss.field];
             }
           }
-        } catch (err) {
-          ////console.log("keyss.field", keyss.field);
-          ////console.log("Object.keys(dataobject)", "______", moduleHandling(keyss_module,datamap, "data"));
-        }
+        } catch (err) {}
       } else {
         let tempval_out = "";
         if (keyss_module) {
@@ -2881,13 +2871,6 @@ export default function TableJS({
         );
       }
     }
-    // if(cellContent){
-    //     if(getType(cellContent)==="object"){
-    //         console.log("is a Object",cellContent);
-    //         // cellContent = null;
-    //     }
-    // }
-    // cellContent = "";
     if (Object.keys(keyss).includes("decimal")) {
       if (getType(keyss.decimal) === "number") {
         if (!isNaN(cellContent)) {
@@ -2902,11 +2885,9 @@ export default function TableJS({
         day: "2-digit",
         hour: "2-digit",
         minute: "2-digit",
-        hour12: true, // Use 12-hour format
+        hour12: true,
       });
-
       cellContent = formatter.format(new Date(cellContent));
-      //console.log(cellContent);
     }
     if (Object.keys(keyss).includes("style")) {
       cellHandling_out.style = keyss.style;
@@ -2923,35 +2904,19 @@ export default function TableJS({
     cellHandling_out.cellContent = cellContent;
     cellHandling_out.idx = idx;
     cellHandling_out.conditionc = conditionc;
-    // //console.log("cellContent",cellContent);
     return cellHandling_out;
   };
+
   var rowindex = {};
+
   const row_handler = (keyssv, co_keys, datamap) => {
     let rindex = co_keys.index ? co_keys.index : "0";
-    if (
-      Number(
-        rindex
-          .replaceAll("internal_dedupe_Borrower_2_", "")
-          .replace(/[^0-9]/g, "")
-      ) > 137 &&
-      Number(
-        rindex
-          .replaceAll("internal_dedupe_Borrower_2_", "")
-          .replace(/[^0-9]/g, "")
-      ) < 142
-    ) {
-      // //console.log("index",index);
-    }
     let r_pro = true;
-    //console.log("index", rindex);
-    if (rindex == "__Notes_1") {
-      //console.log("index", rindex);
-      console.log("index", rindex);
+console.log("row_handler ", rindex );
+    
+    if (rindex == "__Notes_0") {
+console.log("row_handler ", rindex );
     }
-    // if(rindex == "main_Guarantor 1_36_11"){
-    //     r_pro = false;
-    // }
     if (r_pro) {
       let class_Name = co_keys.class_Name ? co_keys.class_Name + "_row" : "";
       let sub_mod_key = co_keys.sub_mod_key ? co_keys.sub_mod_key : null;
@@ -3030,41 +2995,62 @@ export default function TableJS({
                 }
               }
             }
+
             var cellContent = cContent.cellContent;
-            ////console.log("cContent ",cContent);
+
+            // =====================================================================
+            // NOTE CELL RENDERER
+            // Cells with "Note" in their style class contain HTML content that
+            // must be rendered via dangerouslySetInnerHTML instead of as text.
+            //
+            // All comment columns (Appraiser Comments w55, Internal User Comments
+            // w55, L1-L7 COE/BCOM/etc. Note) contain pre-resolved HTML that was
+            // assembled during the fetch phase and requires no further decoding
+            // here — just render directly.
+            //
+            // Legacy w65 path is kept for any remaining raw Accounts Notes cells
+            // that may still carry raw base64 Note_Content from Zoho.
+            // =====================================================================
             if (Object.keys(cContent).includes("style")) {
-                if (cContent.style) {
+              if (cContent.style) {
                 if (cContent.style.includes("Note")) {
-                  let html = "";
-                  try {
-                    if (Array.isArray(cContent.cellContent)) {
-                      html = cContent.cellContent
-                        .map((it) =>
-                          typeof it === "string" ? normalizeNoteHtml(it) : normalizeNoteHtml(JSON.stringify(it))
-                        )
-                        .join("<br><br>");
-                    } else if (typeof cContent.cellContent === "object") {
-                      html = normalizeNoteHtml(JSON.stringify(cContent.cellContent));
-                    } else {
-                      html = normalizeNoteHtml(cContent.cellContent);
-                    }
-                  } catch (e) {
-                    html = cContent.cellContent || "";
+                  console.log("cContent.cellContent ", cContent);
+
+                  const rawCell = cContent.cellContent || "";
+
+                  // w65 = raw content from Zoho Accounts Notes → may be base64
+                  // All others (w55, w12, no-width) = already resolved → render as-is
+                  if (cContent.style.includes("w65")) {
+                    // Only w65 needs base64 check — raw from Zoho
+                    const looksLikeBase64 =
+                      typeof rawCell === "string" &&
+                      rawCell.length > 0 &&
+                      !rawCell.includes("<") &&
+                      !rawCell.includes(" ") &&
+                      !rawCell.includes("\n") &&
+                      /^[A-Za-z0-9+/=]+$/.test(rawCell.trim());
+
+                    const resolvedHtml = looksLikeBase64
+                      ? decodeBase64(rawCell)
+                      : rawCell;
+
+                    cellContent = (
+                      <div dangerouslySetInnerHTML={{ __html: resolvedHtml }} />
+                    );
+                  } else {
+                    // w55 (Appraiser Case Comments Notes_Comment) — already resolved HTML
+                    // w12 (L1 Comments COE_Comments) — already resolved HTML
+                    // All others — render as-is
+                    cellContent = (
+                      <div dangerouslySetInnerHTML={{ __html: rawCell }} />
+                    );
                   }
-                  cellContent = (
-                    <div
-                      dangerouslySetInnerHTML={{
-                        __html: html,
-                      }}
-                    />
-                  );
                 }
               }
             }
 
             let conditionc = cContent.conditionc;
 
-            ////console.log("Object.keys(cContent)",Object.keys(cContent));
             let component = Object.keys(cContent).includes("style")
               ? cContent.style.includes("header")
                 ? "th"
@@ -3075,9 +3061,6 @@ export default function TableJS({
             }
             if (Object.keys(keyss[key]).includes("rowSpan")) {
               rowSpan = keyss[key].rowSpan;
-            }
-            if (print_log) {
-              //console.log("idx >> " + idx + " >>> cellContent>> ", cellContent);
             }
             let tp = { align: "inherit" };
             if (Object.keys(keyss[key]).includes("style")) {
@@ -3118,7 +3101,6 @@ export default function TableJS({
             return cellout();
           });
         } else if (Object.keys(keyssv).includes("table_data")) {
-          //console.log("table_data started >>>> ");
           var tdata = keyssv.table_data;
           var t_datalist = [];
           if (
@@ -3127,12 +3109,6 @@ export default function TableJS({
           ) {
             var thdata = tdata.table_header;
             t_datalist = tdata.datalist;
-            // //console.log("tdata.table_header.length", tdata.table_header.length);
-            // //console.log("t_datalist.length  ", t_datalist.length);
-            // for (let i = 0; i < tdata.table_header.length; i++) {
-            //     t_datalist.push(tdata.table_header[i]);
-            // }
-            // //console.log("t_datalist",t_datalist);
             var proceed = true;
             if (Object.keys(tdata).includes("repeat_criteria")) {
               var mh_key = "";
@@ -3186,7 +3162,6 @@ export default function TableJS({
                 dataobject,
                 tdata.repeat_criteria.length
               );
-              // proceed = false;
               if (t_dataobject) {
                 if (getType(t_dataobject) === "array") {
                   if (t_dataobject.length > 0) {
@@ -3204,7 +3179,6 @@ export default function TableJS({
                   details: tdata.details,
                   source_idx: rindex,
                 };
-                // proceed = false;
                 var t_dataobject = dataobject;
               }
             }
@@ -3261,35 +3235,30 @@ export default function TableJS({
         } else {
           rowindex[rindex] = 1;
         }
-        // console.log("TableRow index >> ", rindex);
         class_Name = rindex + " " + class_Name;
         rindex = rindex + "_parent";
         return conditionr ? (
           <TableRow key={rindex} className={class_Name} id={rindex}>
             {tableCells}
           </TableRow>
-        ) : null; // Return null if condition is false
+        ) : null;
       };
       return rowContent();
     } else {
       return null;
     }
   };
+
   var table_summations = {};
+
   function extractNumbers(inputString, type = "integers") {
-    // Regular expression to match both integer and float numbers
     const numberRegex = /-?\d+(\.\d+)?/g;
-
-    // Find all matches
     const matches = inputString.toString().match(numberRegex);
-
-    // Convert matches to numbers and categorize them
     const numbers = matches ? matches.map(Number) : [];
     if (type !== "floats") {
       var out = numbers.filter((num) => Number.isInteger(num));
     } else {
       var out = parseFloat(numbers);
-      // var out = numbers.filter(num => !Number.isInteger(num));
     }
     if (getType(out) === "array") {
       var oo = out[0];
@@ -3298,20 +3267,18 @@ export default function TableJS({
     }
     return oo;
   }
+
   function addNumbers(a, b) {
-    // Convert inputs to numbers
     const num1 = parseFloat(a);
     const num2 = parseFloat(b);
-
-    // Check if both conversions are valid numbers
     if (isNaN(num1) || isNaN(num2)) {
       throw new Error(
         "Both inputs must be numbers or strings representing numbers."
       );
     }
-
     return num1 + num2;
   }
+
   const summation_operator = (
     s_index,
     datamap,
@@ -3319,7 +3286,6 @@ export default function TableJS({
     data_keys,
     co_keys
   ) => {
-    //console.log("summations", summations, datamap);
     var condition = co_keys.condition;
     var summation_mode = "strict";
     var sub_mod_key = "";
@@ -3327,7 +3293,6 @@ export default function TableJS({
       sub_mod_key = co_keys.sub_mod_key;
     }
     if (Object.keys(co_keys).includes("datalist")) {
-      // co_keys.datalist
     }
     if (Object.keys(summations).includes("summation_mode")) {
       summation_mode = summations.summation_mode;
@@ -3338,7 +3303,6 @@ export default function TableJS({
         summations.summation_columns
       );
     }
-    //console.log("summation_columns", summation_columns);
     var summation_out = {};
 
     if (typeof datamap === "object") {
@@ -3440,9 +3404,10 @@ export default function TableJS({
     }
     return row_handler(summation_data, co_keys, summation_out);
   };
+
   var table_idx = {};
+
   const tableoperator = (report_keyss, class_Name, datamap, to_tbody) => {
-    //console.log("tableoperator > ", report_keyss, class_Name, datamap, to_tbody)
     var maxColumn = 4;
     var table_id = "";
     var source_idx = "";
@@ -3461,9 +3426,6 @@ export default function TableJS({
       }
     }
     if (table_id !== "") {
-      if (table_id == "Bank_Details") {
-        //console.log("Credit_Comments", table_id);
-      }
       if (typeof report_keyss === "object") {
         if (report_keyss.length !== undefined) {
           maxColumn = getMaxColumns(report_keyss);
@@ -3482,9 +3444,6 @@ export default function TableJS({
           } else {
             table_idx[table_id] = 1;
           }
-          // console.log("table_id", table_id);
-          // console.log("tableidx", table_idx);
-          // console.log("source_idx", source_idx);
           let tout_val = (
             <div style={{ maxWidth: "100%", margin: "0 auto" }}>
               <Table
@@ -3497,7 +3456,6 @@ export default function TableJS({
               >
                 <TableBody key={table_id + "_tbody"} id={table_id + "_tbody"}>
                   {report_keyss.map((keyssv, index) => {
-                    //console.log("keyssv 1516", keyssv);
                     var mh_key = "";
                     if (keyssv) {
                       if (getType(keyssv) === "object") {
@@ -3557,7 +3515,6 @@ export default function TableJS({
                                     condition: list_data.datalist[0].condition,
                                     datalist: list_data.datalist,
                                   };
-                                  //var summation = summation_operator(mod_i ? table_id + "_" + mod_i + "_" + index : table_id + "_" + index, datamap, summation_details, list_data.datalist[0], co_keys);
                                 }
                               }
                             }
@@ -3592,7 +3549,6 @@ export default function TableJS({
                                 return Object.keys(mod_val)
                                   .sort()
                                   .map((mod_i) => {
-                                    //console.log("list_data.datalist.length", list_data.datalist.length);
                                     return list_data.datalist.map(
                                       (list_data_keyv, key_index) => {
                                         let co_keys = {
@@ -3635,11 +3591,6 @@ export default function TableJS({
                                   ).includes("summation_details")
                                     ? tbody.summation_details
                                     : null;
-                                  if (summation_details) {
-                                    has_summation = true;
-                                    //let co_keys = { "index": source_idx + "_" + (mod_i ? table_id + "_" + mod_i + "_" + index + "_sum" : table_id + "_" + index + "_sum"), "sub_mod_key": tbody.sub_mod_key, "class_Name": class_Name, "maxColumn": maxColumn, "condition": list_data.datalist[0].condition ,"datalist":list_data.datalist};
-                                    //var summation = summation_operator(mod_i ? table_id + "_" + mod_i + "_" + index : table_id + "_" + index, datamap, summation_details, list_data.datalist[0], co_keys);
-                                  }
                                 }
                               }
                             } else if (rc.length === "data") {
@@ -3743,7 +3694,6 @@ export default function TableJS({
                                           maxColumn: maxColumn,
                                           summation_details: summation_details,
                                         };
-                                        //let co_keys = { "maxColumn": maxColumn };
                                         var no_record_found = {
                                           data: {
                                             col1: {
@@ -3774,7 +3724,6 @@ export default function TableJS({
                                         maxColumn: maxColumn,
                                         summation_details: summation_details,
                                       };
-                                      //let co_keys = { "maxColumn": maxColumn };
                                       var no_record_found = {
                                         data: {
                                           col1: {
@@ -3871,7 +3820,6 @@ export default function TableJS({
                           } else if (
                             Object.keys(keyssv).includes("table_data")
                           ) {
-                            //console.log("table_data started >>>> ");
                             var tdata = keyssv.table_data;
                             var t_datalist = [];
                             var proceed = true;
@@ -3916,11 +3864,6 @@ export default function TableJS({
                                 dataobject,
                                 tdata.repeat_criteria.length
                               );
-                              // if (typeof t_dataobject === "string") {
-                              //   if (t_dataobject !== "") {
-                              //     t_dataobject = JSON.parse(t_dataobject);
-                              //   }
-                              // }
 
                               if (
                                 tdata.repeat_criteria &&
@@ -3928,15 +3871,12 @@ export default function TableJS({
                                 Array.isArray(t_dataobject)
                               ) {
                                 const { field, operator, value } = tdata.repeat_criteria.condition;
-                                
-                                 console.log("tdata ", tdata);
-                                 console.log("tdata.repeat_criteria. ", tdata.repeat_criteria);
+
+                                console.log("tdata ", tdata);
+                                console.log("tdata.repeat_criteria. ", tdata.repeat_criteria);
                                 console.log("field ", field);
                                 console.log("operator ", operator);
                                 console.log("value ", value);
-                                
-
-                                
 
                                 t_dataobject = t_dataobject.filter((row) => {
                                   if (!row || row[field] === undefined || row[field] === null) {
@@ -3991,9 +3931,6 @@ export default function TableJS({
                             }
                             let source_idx_temp =
                               source_idx + "_" + table_id + "_" + index;
-                            if (source_idx === "__main_33__main_34_row") {
-                              console.log("source_idx", source_idx);
-                            }
                             return proceed && conditionr ? (
                               <TableRow
                                 key={source_idx_temp + "_row"}
@@ -4031,7 +3968,6 @@ export default function TableJS({
               </Table>
             </div>
           );
-          //console.log("tout_val",tout_val);
           return tout_val;
         } else {
           return null;
@@ -4039,8 +3975,6 @@ export default function TableJS({
       };
       if (report_keyss) {
         var table_val = tableout();
-        // console.log("table_val >>> ", table_val);
-        //console.log("rowindex",rowindex);
         return table_val;
       } else {
         return null;
@@ -4049,12 +3983,10 @@ export default function TableJS({
       return null;
     }
   };
-  const generatePdf = () => {
-    //var doc = new jsPDF();
-    const table_content = table11Ref.current;
-    // const { jsPDF } = window.jspdf;
 
-    let doc = new jsPDF("p", "px", [1480, 2093]); // Custom page size
+  const generatePdf = () => {
+    const table_content = table11Ref.current;
+    let doc = new jsPDF("p", "px", [1480, 2093]);
 
     doc.html(table_content, {
       callback: function (doc) {
@@ -4095,21 +4027,6 @@ export default function TableJS({
             file: pdf_name,
           },
         };
-        // window.ZOHO.CRM.API.uploadFile(config).then(function(data) {
-        //     console.log(data);
-        //     var config={
-        //         Entity:"Test",
-        //         APIData:{
-        //             "id": "419602000093857682",
-        //             "FIle": [{"file_id":data["data"][0]["details"]["id"]}]
-        //         },
-        //         Trigger:["workflow"]
-        //     }
-        //     window.ZOHO.CRM.API.updateRecord(config)
-        //     .then(function(data){
-        //         console.log(data)
-        //     })
-        // })
       },
       x: 0,
       y: 0,
@@ -4123,7 +4040,7 @@ export default function TableJS({
   };
 
   const table11Ref = useRef(null);
-  //console.log("report_keys", report_keys)
+
   return (
     <div
       style={{
@@ -4152,9 +4069,6 @@ export default function TableJS({
         <>
           {dataobject !== null ? (
             <>
-              {/* <div style={{ textAlign: 'right' }}>
-                                     <Button sx={{ mb: 2 }} size='small' id="printPageButton" variant='contained' onClick={e => generatePdf()}>Download</Button>
-                                </div>*/}
               <br></br>
               <br></br>
               <TableContainer
@@ -4180,7 +4094,6 @@ export default function TableJS({
               <Backdrop
                 sx={{ color: "black", backgroundColor: "white" }}
                 open={true}
-                // onClick={handleClose}
               >
                 <CircularProgressWithLabel value={progress} />
               </Backdrop>

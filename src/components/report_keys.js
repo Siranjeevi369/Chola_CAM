@@ -5068,32 +5068,45 @@ var report_keys_local = {
               data: {
                 col1: {
                   type: "text",
-                  style: "text1_b w35",
+                  style: "text1_b w30",
                   value: "Added By",
                 },
                 col2: {
                   type: "text",
-                  style: "text1_b w65",
+                  style: "text1_b w15",
+                  value: "Role",
+                },
+                col3: {
+                  type: "text",
+                  style: "text1_b w55",
                   value: "Content",
                 },
               },
             },
           ],
-          details: { id: "Notes" },
-          repeat_criteria: { length: "data", module: "Accounts.Notes" },
+          details: { id: "Appraiser_Case_Comments" },
+          repeat_criteria: {
+            length: "data",
+            module: "Appraiser_Comments_Master",
+            field: "recorddata",
+          },
           datalist: [
             {
-              condition:"Appraiser_Comments",
               data: {
                 col1: {
                   type: "object",
-                  style: "text1 w35",
-                  field: "Note_Title",
+                  style: "text1 w30",
+                  field: "User_Name",
                 },
                 col2: {
                   type: "object",
-                  style: "text1 w65 Note",
-                  field: "Note_Content",
+                  style: "text1 w15",
+                  field: "Role",
+                },
+                col3: {
+                  type: "object",
+                  style: "text1 w55 Note",
+                  field: "Notes_Comment",
                 },
               },
             },
@@ -5335,14 +5348,8 @@ var report_keys_local = {
 
     repeat_criteria: {
       length: "data",
-      module: "Overall_Eligibility",
-      field: "Appraiser_Comment",
-      // condition:"sf219_"
-      condition: {
-        field: "Comments_Type",
-        operator: "equal",
-        value: "Internal User Comment"
-      }
+      module: "Internal_User_Comments_Master",
+      field: "recorddata",
     },
 
     datalist: [
@@ -8286,19 +8293,9 @@ var condition_keys = {
     ],
     condition_pattern: "(1)",
   },
-  Appraiser_Comments: {
-        condition_list: [
-            {
-                1: {
-                    field: "Note_Title",
-                    operator: "not_contains",
-                    value: "<p>"
-                }
-            }
-        ],
-        condition_pattern: "(1)"
-    },
-    sf219_:{
+  // Appraiser_Comments condition key removed – no longer needed.
+  // New Appraiser Comments table reads pre-filtered Appraiser_Comments_Master array.
+  sf219_:{
         condition_list: [
             {
                 1: {
